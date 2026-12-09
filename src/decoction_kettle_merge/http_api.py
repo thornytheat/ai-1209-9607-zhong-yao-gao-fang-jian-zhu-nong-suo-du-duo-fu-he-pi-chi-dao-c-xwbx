@@ -11,6 +11,8 @@ from urllib.parse import urlparse
 from decoction_kettle_merge.apothecary_wal_db.contracts import (
     OptimisticLockError,
     RecipeNotFoundError,
+    TrialNotFoundError,
+    TrialPromotionBlockedError,
 )
 from decoction_kettle_merge.coordinator import DecoctionCoordinator
 from decoction_kettle_merge.decoct_drift_fence.contracts import StaleVersionFenceError
@@ -18,6 +20,7 @@ from decoction_kettle_merge.kettle_batch_ingest.contracts import (
     BatchIngestError,
     KettleAssayRecord,
 )
+from decoction_kettle_merge.recipe_trial_promotion.contracts import TrialConfigError
 
 
 REGISTERED_ROUTES = (
@@ -28,6 +31,9 @@ REGISTERED_ROUTES = (
     {"method": "POST", "path": "/api/v1/batches/ingest-commit"},
     {"method": "POST", "path": "/api/v1/batches/retract"},
     {"method": "POST", "path": "/api/v1/recipes/rollback"},
+    {"method": "GET", "path": "/api/v1/recipes/trials"},
+    {"method": "POST", "path": "/api/v1/recipes/trials"},
+    {"method": "POST", "path": "/api/v1/recipes/trials/promote"},
 )
 
 
@@ -125,8 +131,65 @@ class DecoctionApiRouter:
                 res = self.coordinator.rollback_version(target_ver, expected_lock_rev=expected_rev)
                 return int(HTTPStatus.OK), res
 
+            if verb == "GET" and path == "/api/v1/recipes/trials":
+                status_raw = payload.get("status") if body else None
+                status = str(status_raw).strip() if status_raw else None
+                trials = self.coordinator.ledger.list_trials(status=status)
+                return int(HTTPStatus.OK), {"trials": [t.to_dict() for t in trials]}
+
+            if verb == "POST" and path == "/api/v1/recipes/trials":
+                trial_id = str(payload.get("trial_id", "")).strip()
+                batch_id = str(payload.get("batch_id", "")).strip()
+                candidate = payload.get("candidate")
+                if not trial_id or not batch_id or not isinstance(candidate, dict):
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "invalid_request",
+                        "detail": "trial_id, batch_id, and candidate are required",
+                    }
+                raw_records = payload.get("records", [])
+                if not isinstance(raw_records, list):
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "invalid_request",
+                        "detail": "records must be a list",
+                    }
+                records = [KettleAssayRecord.from_dict(item) for item in raw_records]
+                cutoff_raw = payload.get("cutoff_ts")
+                cutoff_ts = float(cutoff_raw) if cutoff_raw is not None else None
+                res = self.coordinator.run_recipe_trial(
+                    trial_id=trial_id,
+                    candidate=candidate,
+                    records=records,
+                    batch_id=batch_id,
+                    batch_size=int(payload.get("batch_size", 4)),
+                    cutoff_ts=cutoff_ts,
+                )
+                return int(HTTPStatus.OK), res
+
+            if verb == "POST" and path == "/api/v1/recipes/trials/promote":
+                trial_id = str(payload.get("trial_id", "")).strip()
+                if not trial_id:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "invalid_request",
+                        "detail": "trial_id is required",
+                    }
+                expected_rev = int(payload["expected_lock_rev"])
+                idem_raw = payload.get("idempotency_key")
+                idem_key = str(idem_raw).strip() if idem_raw else None
+                res = self.coordinator.promote_recipe_trial(
+                    trial_id=trial_id,
+                    expected_lock_rev=expected_rev,
+                    idempotency_key=idem_key,
+                )
+                return int(HTTPStatus.OK), res
+
             return int(HTTPStatus.NOT_FOUND), {"error": "not_found", "path": path}
 
+        except TrialPromotionBlockedError as exc:
+            return int(HTTPStatus.UNPROCESSABLE_ENTITY), {"error": "promotion_blocked", "detail": str(exc)}
+        except TrialNotFoundError as exc:
+            return int(HTTPStatus.NOT_FOUND), {"error": "trial_not_found", "detail": str(exc)}
+        except TrialConfigError as exc:
+            return int(HTTPStatus.BAD_REQUEST), {"error": "invalid_trial_candidate", "detail": str(exc)}
         except (OptimisticLockError, StaleVersionFenceError) as exc:
             return int(HTTPStatus.CONFLICT), {"error": "conflict", "detail": str(exc)}
         except RecipeNotFoundError as exc:

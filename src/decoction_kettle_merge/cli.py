@@ -89,6 +89,92 @@ def run_fault_replay() -> dict[str, object]:
     return payload
 
 
+def run_trial_bench(items: int) -> dict[str, object]:
+    """Benchmark trial-calculation overhead against the live pipeline under the 3x budget."""
+    probe = KettleRetractProbe()
+    res = probe.run_trial_overhead_bench(items=items)
+    payload = res.to_dict()
+    payload["command"] = "trial-bench"
+    return payload
+
+
+def run_trial_demo() -> dict[str, object]:
+    """Exercise read-only trial calculation, stale-token rejection, and promotion end to end."""
+    import tempfile
+
+    from decoction_kettle_merge.apothecary_wal_db.contracts import OptimisticLockError
+    from decoction_kettle_merge.recipe_trial_promotion import TrialCandidate
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = str(Path(tmpdir) / "kettle_trial.db")
+        coord = DecoctionCoordinator(db_path=db_file)
+        try:
+            snap = coord.ledger.get_active_snapshot()
+            records = coord.probe.generate_synthetic_kettles(
+                24,
+                seed=202,
+                include_wash=True,
+                include_sentinels=True,
+                steam_offset=1e8,
+            )
+            candidate = TrialCandidate(
+                candidate_version="v2",
+                brix_scales=(1.15, 0.95, 1.05, 0.9),
+                weights=(0.18, 0.1, -0.04, 0.06),
+                bias=0.05,
+            )
+            trial = coord.run_recipe_trial(
+                trial_id="trial-demo-001",
+                candidate=candidate,
+                records=records,
+                batch_id="trial-batch-001",
+                batch_size=4,
+            )
+            token_rev = int(trial["simulation"]["baseline_lock_rev"])  # type: ignore[index]
+
+            # A kettle close (online commit) after the trial invalidates the trial token.
+            coord.process_and_commit(
+                batch_id="late-close-batch",
+                records=records[:6],
+                idempotency_key="late-close-001",
+                expected_lock_rev=token_rev,
+                batch_size=4,
+            )
+            stale_blocked = False
+            try:
+                coord.promote_recipe_trial("trial-demo-001", expected_lock_rev=token_rev)
+            except OptimisticLockError:
+                stale_blocked = True
+
+            # A fresh trial against the new revision promotes successfully and is dedup-safe.
+            current_rev = coord.ledger.get_active_snapshot().lock_rev
+            fresh = coord.run_recipe_trial(
+                trial_id="trial-demo-002",
+                candidate=candidate,
+                records=records,
+                batch_id="trial-batch-002",
+                batch_size=4,
+            )
+            promotion = coord.promote_recipe_trial(
+                "trial-demo-002",
+                expected_lock_rev=current_rev,
+            )
+            retry = coord.promote_recipe_trial(
+                "trial-demo-002",
+                expected_lock_rev=promotion["lock_rev"],
+            )
+            return {
+                "command": "trial-demo",
+                "trial_verdict": trial["verdict"],
+                "stale_promotion_blocked": stale_blocked,
+                "promotion": promotion,
+                "retry_deduplicated": bool(retry["deduplicated"]),
+                "active_version": coord.ledger.get_active_snapshot().recipe_version,
+            }
+        finally:
+            coord.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -103,6 +189,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--items", type=int, default=800, help="Number of kettle records")
 
     sub.add_parser("fault-replay", help="Run parity and fault-isolation replay suite")
+
+    sub.add_parser("trial-demo", help="Run read-only trial, stale-token rejection, and promotion demo")
+
+    trial_bench_p = sub.add_parser("trial-bench", help="Benchmark trial overhead against the live pipeline")
+    trial_bench_p.add_argument("--items", type=int, default=800, help="Number of kettle records")
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host address")
@@ -130,6 +221,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         out = run_fault_replay()
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if out.get("all_passed") else 1
+    if args.command == "trial-demo":
+        print(json.dumps(run_trial_demo(), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "trial-bench":
+        print(json.dumps(run_trial_bench(args.items), ensure_ascii=False, indent=2))
+        return 0
     if args.command == "serve":
         server, coordinator = create_server(host=args.host, port=args.port, db_path=args.db_path)
         try:

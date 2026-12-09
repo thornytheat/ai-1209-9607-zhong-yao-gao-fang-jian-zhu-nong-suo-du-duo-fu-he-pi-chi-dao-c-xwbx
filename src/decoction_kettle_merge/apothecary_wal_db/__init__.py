@@ -4,9 +4,13 @@ from .contracts import (
     CommitReceipt,
     CommittedRunRecord,
     OptimisticLockError,
+    PromotionReceipt,
     RecipeNotFoundError,
     RecipeSnapshot,
     RetractionResult,
+    TrialNotFoundError,
+    TrialPromotionBlockedError,
+    TrialRecord,
 )
 from .service import ApothecaryWalLedger
 
@@ -15,7 +19,11 @@ __all__ = [
     "CommitReceipt",
     "CommittedRunRecord",
     "OptimisticLockError",
+    "PromotionReceipt",
     "RecipeNotFoundError",
     "RecipeSnapshot",
     "RetractionResult",
+    "TrialNotFoundError",
+    "TrialPromotionBlockedError",
+    "TrialRecord",
 ]

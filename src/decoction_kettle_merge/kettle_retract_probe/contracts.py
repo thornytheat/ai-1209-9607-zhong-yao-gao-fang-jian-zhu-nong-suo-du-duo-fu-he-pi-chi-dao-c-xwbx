@@ -84,3 +84,30 @@ class FaultReplaySummary:
             "all_passed": self.all_passed,
             "details": self.details,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class TrialOverheadBenchResult:
+    """Timing and peak-memory comparison of a recipe trial against the online pipeline."""
+
+    items: int
+    live_elapsed_ms: float
+    trial_elapsed_ms: float
+    time_ratio: float
+    live_peak_kb: float
+    trial_peak_kb: float
+    memory_ratio: float
+    budget_ok: bool
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize the trial overhead benchmark."""
+        return {
+            "items": self.items,
+            "live_elapsed_ms": round(self.live_elapsed_ms, 3),
+            "trial_elapsed_ms": round(self.trial_elapsed_ms, 3),
+            "time_ratio": round(self.time_ratio, 3),
+            "live_peak_kb": round(self.live_peak_kb, 2),
+            "trial_peak_kb": round(self.trial_peak_kb, 2),
+            "memory_ratio": round(self.memory_ratio, 3),
+            "budget_ok": self.budget_ok,
+        }

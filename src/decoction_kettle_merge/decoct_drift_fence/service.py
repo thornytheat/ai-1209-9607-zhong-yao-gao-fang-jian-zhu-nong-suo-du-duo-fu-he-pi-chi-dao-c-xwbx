@@ -176,6 +176,131 @@ class DecoctDriftFence:
         )
 
     @staticmethod
+    def _line_mean_abs_residual(
+        samples: Sequence[NormalizedKettleSample],
+        params: ModelParameters,
+    ) -> float:
+        total = 0.0
+        count = 0
+        for sample in samples:
+            if not sample.active or sample.weight <= 0.0:
+                continue
+            pred = sum(params.weights[j] * sample.x_norm[j] for j in range(4)) + params.bias
+            err = abs(pred - sample.y_centered)
+            if math.isfinite(err):
+                total += err
+                count += 1
+        return total / count if count else 0.0
+
+    @staticmethod
+    def _core_mean_abs_residual(
+        samples: Sequence[NormalizedKettleSample],
+        params: ModelParameters,
+        reliable_kettle_ids: Sequence[str],
+    ) -> float:
+        reliable = set(reliable_kettle_ids)
+        total = 0.0
+        count = 0
+        for sample in samples:
+            if not sample.active or sample.weight <= 0.0 or sample.kettle_id not in reliable:
+                continue
+            pred = sum(params.weights[j] * sample.x_norm[j] for j in range(4)) + params.bias
+            err = abs(pred - sample.y_centered)
+            if math.isfinite(err):
+                total += err
+                count += 1
+        return total / count if count else 0.0
+
+    def adjudicate_promotion(
+        self,
+        samples: Sequence[NormalizedKettleSample],
+        proposed_params: ModelParameters,
+        baseline_params: ModelParameters,
+        active_snapshot: RecipeSnapshot,
+        expected_epoch: int,
+        config: DriftFenceConfig | None = None,
+    ) -> DriftVerdict:
+        """System-level cutover decision for a recipe trial.
+
+        Beyond the ordinary version/epoch/drift checks, steam-surge outlier kettles are
+        identified against the *trusted baseline* parameters: detecting them under the
+        proposal would let a proposal that overfits the surge erase its own outlier
+        signal. The reliable (non-surge) core must genuinely improve beyond tolerance;
+        a proposal whose apparent gain exists only on surge kettles is blocked
+        (``surge_driven_line_drift``). A real core improvement is released even when
+        surge kettles remain present.
+        """
+        cfg = config or self.config
+        base_verdict = self.evaluate_gate(
+            samples=samples,
+            proposed_params=proposed_params,
+            baseline_params=baseline_params,
+            active_snapshot=active_snapshot,
+            expected_epoch=expected_epoch,
+            config=cfg,
+        )
+
+        # Surge kettles are a physical kettle property, judged against the trusted model.
+        baseline_reliabilities = self.compute_kettle_reliabilities(samples, baseline_params, cfg)
+        outlier_ids = tuple(r.kettle_id for r in baseline_reliabilities if r.is_outlier)
+        reliable_ids = tuple(r.kettle_id for r in baseline_reliabilities if not r.is_outlier)
+        line_mae = self._line_mean_abs_residual(samples, proposed_params)
+        core_baseline = self._core_mean_abs_residual(samples, baseline_params, reliable_ids)
+        core_proposed = self._core_mean_abs_residual(samples, proposed_params, reliable_ids)
+
+        enriched = DriftVerdict(
+            approved=base_verdict.approved,
+            block_reason=base_verdict.block_reason,
+            recipe_version=base_verdict.recipe_version,
+            checkpoint_epoch=base_verdict.checkpoint_epoch,
+            active_ratio=base_verdict.active_ratio,
+            weight_drift_norm=base_verdict.weight_drift_norm,
+            outlier_kettles=outlier_ids,
+            reliabilities=baseline_reliabilities,
+            line_mean_abs_residual=line_mae,
+            reliable_kettle_ids=reliable_ids,
+            core_residual_baseline=core_baseline,
+            core_residual_proposed=core_proposed,
+        )
+        if not base_verdict.approved:
+            return enriched
+        if not outlier_ids:
+            return enriched
+        if not reliable_ids:
+            return DriftVerdict(
+                approved=False,
+                block_reason="all_kettles_surge_outliers",
+                recipe_version=enriched.recipe_version,
+                checkpoint_epoch=enriched.checkpoint_epoch,
+                active_ratio=enriched.active_ratio,
+                weight_drift_norm=enriched.weight_drift_norm,
+                outlier_kettles=outlier_ids,
+                reliabilities=baseline_reliabilities,
+                line_mean_abs_residual=line_mae,
+                reliable_kettle_ids=(),
+                core_residual_baseline=core_baseline,
+                core_residual_proposed=core_proposed,
+            )
+        # Reject apparent improvements that exist only on surge kettles while the stable
+        # core degrades or merely flat-lines within numerical tolerance.
+        if core_proposed > core_baseline - cfg.surge_core_tolerance:
+            return DriftVerdict(
+                approved=False,
+                block_reason="surge_driven_line_drift",
+                recipe_version=enriched.recipe_version,
+                checkpoint_epoch=enriched.checkpoint_epoch,
+                active_ratio=enriched.active_ratio,
+                weight_drift_norm=enriched.weight_drift_norm,
+                outlier_kettles=outlier_ids,
+                reliabilities=baseline_reliabilities,
+                line_mean_abs_residual=line_mae,
+                reliable_kettle_ids=reliable_ids,
+                core_residual_baseline=core_baseline,
+                core_residual_proposed=core_proposed,
+            )
+        return enriched
+
+    @staticmethod
     def reconcile_accumulator(
         ledger: ApothecaryWalLedger,
         acc_state: WeightAccumulatorState,

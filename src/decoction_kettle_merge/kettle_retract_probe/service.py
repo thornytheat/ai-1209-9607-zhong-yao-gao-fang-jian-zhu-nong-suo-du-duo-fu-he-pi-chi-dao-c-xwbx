@@ -19,8 +19,10 @@ from decoction_kettle_merge.herbal_shard_fold.contracts import ModelParameters
 from decoction_kettle_merge.herbal_shard_fold.service import HerbalShardFolder
 from decoction_kettle_merge.kettle_batch_ingest.contracts import KettleAssayRecord
 from decoction_kettle_merge.kettle_batch_ingest.service import KettleBatchIngestor
+from decoction_kettle_merge.recipe_trial_promotion.contracts import TrialCandidate
+from decoction_kettle_merge.recipe_trial_promotion.service import RecipeTrialRunner
 
-from .contracts import BenchProbeResult, FaultReplaySummary, ParityComparison
+from .contracts import BenchProbeResult, FaultReplaySummary, ParityComparison, TrialOverheadBenchResult
 
 
 class KettleRetractProbe:
@@ -176,6 +178,92 @@ class KettleRetractProbe:
         throughput = (n_full / (elapsed_ms / 1000.0)) if elapsed_ms > 0.0 else 0.0
         ratio = (elapsed_ms / half_ms) if half_ms > 0.0 else 1.0
         return BenchProbeResult(n_full, elapsed_ms, throughput, p95_ms, peak_bytes / 1024.0, half_ms, ratio, ratio < 3.5)
+
+    def run_trial_overhead_bench(
+        self,
+        items: int = 800,
+        budget: float = 3.0,
+    ) -> TrialOverheadBenchResult:
+        """Compare a read-only recipe trial against the live pipeline for the 3x budget."""
+        n_full = max(int(items), 40)
+        snap = RecipeSnapshot(
+            "v1",
+            (1.0, 1.0, 1.0, 1.0),
+            (0.1, 0.05, -0.02, 0.03),
+            0.0,
+            0,
+            1,
+            1,
+            0.0,
+        )
+        candidate = TrialCandidate(
+            candidate_version="v2-trial",
+            brix_scales=(1.15, 0.95, 1.05, 0.9),
+            weights=(0.18, 0.1, -0.04, 0.06),
+            bias=0.05,
+        )
+        cfg = ScheduleConfig()
+        records = self.generate_synthetic_kettles(n_full, seed=22)
+
+        def _live_pass() -> None:
+            self._run_sliced_step(records, snap, cfg, batch_size=16)
+
+        # Warm up both code paths so import/jit noise does not distort the ratio.
+        _live_pass()
+        ledger = ApothecaryWalLedger(":memory:")
+        try:
+            ledger.seed_recipe(
+                "v1",
+                snap.brix_scales,
+                snap.weights,
+                snap.bias,
+                True,
+            )
+            runner = RecipeTrialRunner(ledger, schedule_cfg=cfg)
+
+            def _trial_pass() -> None:
+                runner.run_trial(
+                    trial_id="bench-trial",
+                    candidate=candidate,
+                    records=records,
+                    batch_id="bench-trial-batch",
+                    batch_size=16,
+                    persist=False,
+                )
+
+            _trial_pass()
+
+            t0 = time.perf_counter()
+            _live_pass()
+            live_ms = (time.perf_counter() - t0) * 1000.0
+            t1 = time.perf_counter()
+            _trial_pass()
+            trial_ms = (time.perf_counter() - t1) * 1000.0
+
+            tracemalloc.start()
+            _live_pass()
+            _, live_peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            tracemalloc.start()
+            _trial_pass()
+            _, trial_peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+        finally:
+            ledger.close()
+
+        time_ratio = trial_ms / live_ms if live_ms > 0.0 else 1.0
+        memory_ratio = trial_peak / live_peak if live_peak > 0 else 1.0
+        return TrialOverheadBenchResult(
+            items=n_full,
+            live_elapsed_ms=live_ms,
+            trial_elapsed_ms=trial_ms,
+            time_ratio=time_ratio,
+            live_peak_kb=live_peak / 1024.0,
+            trial_peak_kb=trial_peak / 1024.0,
+            memory_ratio=memory_ratio,
+            budget_ok=time_ratio <= budget and memory_ratio <= budget,
+        )
 
     def run_fault_replay(self, db_path: str = ":memory:") -> FaultReplaySummary:
         """Execute deterministic fault-replay suite across masking, scale, retraction, and rollback."""

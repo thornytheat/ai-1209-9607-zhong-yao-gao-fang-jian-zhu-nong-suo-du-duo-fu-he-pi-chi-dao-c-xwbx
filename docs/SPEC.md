@@ -43,4 +43,44 @@
 | `POST /api/v1/batches/ingest-commit` | 接入釜次样本、对齐累积并幂等提交（需携带 `idempotency_key` 与 `expected_lock_rev`） |
 | `POST /api/v1/batches/retract` | 撤回迟到/作废的 `run_ids` 并触发干净重算 |
 | `POST /api/v1/recipes/rollback` | 回滚至目标 `target_version` 并隔离旧版本累积状态 |
+| `GET /api/v1/recipes/trials` | 列出试算记录（可选 `status` 过滤） |
+| `POST /api/v1/recipes/trials` | 只读试算候选规程，不改动线上规程/权重/生效釜次 |
+| `POST /api/v1/recipes/trials/promote` | 持试算围栏令牌晋级候选规程，原子互斥且重试幂等 |
 | `GET /api/v1/diagnostics/parity` | 执行轻量多切分等价性校验并返回误差摘要 |
+
+## 5. 试算与晋级契约
+
+### 5.1 只读试算（`POST /api/v1/recipes/trials`）
+
+- 试算在**瞬时候选规程快照**上复用与线上提交完全相同的确定性校准管线
+  （接入→掩码→矩→缩放→折叠→步进→裁决），不写入 `recipe_versions`、
+  不推进 `lock_rev`/`state_epoch`、不登记生效釜次。
+- 试算结果绑定试算发起时刻的 `baseline_lock_rev` 与 `baseline_state_epoch` 围栏令牌，
+  并生成内容摘要 `digest`（候选版本 + 规范排序 `run_ids` + 模拟参数）。
+- **切版一致性**：候选规程晋级后，对同一批记录在线重算得到的权重、偏置与步数，
+  必须与试算模拟值逐值相等（共享同一管线函数，浮点结果位级一致）。
+
+### 5.2 晋级失效与互斥（`POST /api/v1/recipes/trials/promote`）
+
+- 试算之后若发生收釜（在线提交）、迟到记录撤回或规程回切，`lock_rev`/`state_epoch`
+  已推进；携带旧令牌的晋级返回 `409 conflict` 且台账保持不变。
+- 裁决未通过的试算（`verdict.approved=false`）即使令牌新鲜也返回
+  `422 promotion_blocked`，台账保持不变。
+- 晋级与回切在同一 `BEGIN IMMEDIATE` 事务内完成检查与切换，写事务由进程内锁串行化，
+  并发双方只有一个生效，落败方在乐观锁修订号校验处干净失败。
+- 成功晋级后试算置 `promoted` 并登记幂等键；同一试算的重试返回去重回执，不重复生效。
+
+### 5.3 突涌釜系统裁决（`decoct_drift_fence.adjudicate_promotion`）
+
+- 蒸汽突涌离群釜以**受信基线参数**计算的釜级残差 MAD z 分识别，避免提案通过过拟合
+  突涌釜而抹除自身离群信号。
+- 非突涌的可靠釜集合必须在容差 `surge_core_tolerance` 之外取得真实残差改进；
+  若表观收益仅来自突涌釜而可靠核心退化或原地踏步，裁决
+  `surge_driven_line_drift` 拦截；存在可靠核心真实改进时连同突涌釜一并放行。
+- 全部釜均被判为突涌离群时以 `all_kettles_surge_outliers` 拦截；
+  无离群釜时退回常规版本/纪元/漂移/活跃率门禁。
+
+### 5.4 资源预算
+
+- 800 釜规模下，试算路径相对现网管线的耗时比与峰值内存比均不得超过 3×
+  （`cli trial-bench --items 800`，探针 `run_trial_overhead_bench`）。

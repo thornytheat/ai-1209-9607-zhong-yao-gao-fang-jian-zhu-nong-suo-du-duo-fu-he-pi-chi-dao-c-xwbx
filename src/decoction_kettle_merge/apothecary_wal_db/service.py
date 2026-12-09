@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from typing import Iterator, Sequence
@@ -12,9 +13,13 @@ from .contracts import (
     CommitReceipt,
     CommittedRunRecord,
     OptimisticLockError,
+    PromotionReceipt,
     RecipeNotFoundError,
     RecipeSnapshot,
     RetractionResult,
+    TrialPromotionBlockedError,
+    TrialRecord,
+    TrialNotFoundError,
 )
 
 
@@ -23,6 +28,11 @@ class ApothecaryWalLedger:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self.db_path = db_path
+        # The single sqlite3 connection may be shared by worker threads (ThreadingHTTPServer).
+        # An RLock makes each BEGIN IMMEDIATE ... COMMIT block atomic relative to other
+        # threads so transactions never nest on the same connection; the loser of a
+        # concurrent promotion/rollback then fails cleanly on the optimistic revision check.
+        self._tx_lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON"):
@@ -51,20 +61,28 @@ class ApothecaryWalLedger:
             "id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL,"
             "recipe_version TEXT NOT NULL, state_epoch INTEGER NOT NULL,"
             "detail_json TEXT NOT NULL, created_at REAL NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS recipe_trials ("
+            "trial_id TEXT PRIMARY KEY, candidate_version TEXT NOT NULL,"
+            "baseline_version TEXT NOT NULL, baseline_lock_rev INTEGER NOT NULL,"
+            "baseline_state_epoch INTEGER NOT NULL, digest TEXT NOT NULL,"
+            "status TEXT NOT NULL, verdict_json TEXT NOT NULL,"
+            "simulated_json TEXT NOT NULL, candidate_snapshot_json TEXT NOT NULL,"
+            "promotion_idempotency_key TEXT, created_at REAL NOT NULL);"
         )
 
     @contextmanager
     def _immediate_tx(self) -> Iterator[sqlite3.Cursor]:
         cur = self._conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        try:
-            yield cur
-            cur.execute("COMMIT")
-        except Exception:
-            cur.execute("ROLLBACK")
-            raise
-        finally:
-            cur.close()
+        with self._tx_lock:
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                yield cur
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+            finally:
+                cur.close()
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -113,6 +131,184 @@ class ApothecaryWalLedger:
             "VALUES (?, ?, ?, ?, ?)",
             (event_type, version, epoch, json.dumps(detail), now),
         )
+
+    @staticmethod
+    def _row_to_trial(row: sqlite3.Row) -> TrialRecord:
+        return TrialRecord(
+            trial_id=str(row["trial_id"]),
+            candidate_version=str(row["candidate_version"]),
+            baseline_version=str(row["baseline_version"]),
+            baseline_lock_rev=int(row["baseline_lock_rev"]),
+            baseline_state_epoch=int(row["baseline_state_epoch"]),
+            digest=str(row["digest"]),
+            status=str(row["status"]),
+            verdict=json.loads(str(row["verdict_json"])),
+            simulated=json.loads(str(row["simulated_json"])),
+            candidate_snapshot=json.loads(str(row["candidate_snapshot_json"])),
+            created_at=float(row["created_at"]),
+        )
+
+    def save_trial(self, trial: TrialRecord) -> TrialRecord:
+        """Persist a dry-run trial. Online recipe, weights, and effective runs stay untouched."""
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO recipe_trials (trial_id, candidate_version, baseline_version, baseline_lock_rev,"
+                "baseline_state_epoch, digest, status, verdict_json, simulated_json, candidate_snapshot_json,"
+                "promotion_idempotency_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) "
+                "ON CONFLICT(trial_id) DO UPDATE SET "
+                "verdict_json = excluded.verdict_json, simulated_json = excluded.simulated_json,"
+                "candidate_snapshot_json = excluded.candidate_snapshot_json, status = excluded.status,"
+                "digest = excluded.digest, created_at = excluded.created_at",
+                (
+                    trial.trial_id,
+                    trial.candidate_version,
+                    trial.baseline_version,
+                    trial.baseline_lock_rev,
+                    trial.baseline_state_epoch,
+                    trial.digest,
+                    trial.status,
+                    json.dumps(trial.verdict),
+                    json.dumps(trial.simulated),
+                    json.dumps(trial.candidate_snapshot),
+                    trial.created_at,
+                ),
+            )
+        return trial
+
+    def get_trial(self, trial_id: str) -> TrialRecord:
+        """Fetch a persisted trial calculation by its identifier."""
+        row = self._conn.execute("SELECT * FROM recipe_trials WHERE trial_id = ?", (trial_id,)).fetchone()
+        if row is None:
+            raise TrialNotFoundError(f"recipe trial not found: {trial_id}")
+        return self._row_to_trial(row)
+
+    def list_trials(self, status: str | None = None) -> tuple[TrialRecord, ...]:
+        """List persisted trial calculations, newest first, optionally filtered by status."""
+        if status is None:
+            rows = self._conn.execute("SELECT * FROM recipe_trials ORDER BY created_at DESC, trial_id ASC").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM recipe_trials WHERE status = ? ORDER BY created_at DESC, trial_id ASC",
+                (status,),
+            ).fetchall()
+        return tuple(self._row_to_trial(r) for r in rows)
+
+    def promote_trial(
+        self,
+        trial_id: str,
+        idempotency_key: str,
+        expected_lock_rev: int,
+    ) -> PromotionReceipt:
+        """Atomically cut the active recipe over to an approved trial's candidate snapshot.
+
+        The whole check-and-cut sequence runs inside one BEGIN IMMEDIATE transaction so a
+        concurrent promotion or rollback cannot also take effect. Stale lock revisions are
+        rejected and the ledger is left untouched; retries with the same key are deduplicated.
+        """
+        now = time.time()
+        with self._immediate_tx() as cur:
+            trial_row = cur.execute("SELECT * FROM recipe_trials WHERE trial_id = ?", (trial_id,)).fetchone()
+            if trial_row is None:
+                raise TrialNotFoundError(f"recipe trial not found: {trial_id}")
+            trial = self._row_to_trial(trial_row)
+
+            dup = cur.execute(
+                "SELECT promotion_idempotency_key FROM recipe_trials WHERE trial_id = ?",
+                (trial_id,),
+            ).fetchone()
+            dup_key = dup["promotion_idempotency_key"] if dup is not None else None
+            if dup_key is not None:
+                active_row = cur.execute(
+                    "SELECT * FROM recipe_versions WHERE is_active = 1 LIMIT 1"
+                ).fetchone()
+                snap = self._row_to_snapshot(active_row)
+                return PromotionReceipt(
+                    trial_id=trial_id,
+                    candidate_version=trial.candidate_version,
+                    deduplicated=True,
+                    snapshot=snap,
+                    previous_lock_rev=trial.baseline_lock_rev,
+                    lock_rev=snap.lock_rev,
+                    state_epoch=snap.state_epoch,
+                )
+
+            if not bool(trial.verdict.get("approved", False)):
+                reason = str(trial.verdict.get("block_reason", "unknown"))
+                raise TrialPromotionBlockedError(f"trial {trial_id!r} not promotable: {reason}")
+
+            active_row = cur.execute("SELECT * FROM recipe_versions WHERE is_active = 1 LIMIT 1").fetchone()
+            if active_row is None:
+                raise RecipeNotFoundError("no active recipe version for promotion")
+            current_rev = int(active_row["lock_rev"])
+            if current_rev != expected_lock_rev:
+                raise OptimisticLockError(
+                    f"stale lock_rev on promotion: expected {expected_lock_rev}, actual {current_rev}"
+                )
+
+            cand = trial.candidate_snapshot
+            scales = [float(x) for x in cand["brix_scales"]]
+            weights = [float(x) for x in cand["weights"]]
+            base_w = [float(x) for x in cand.get("base_weights", cand["weights"])]
+            bias = float(cand["bias"])
+            base_bias = float(cand.get("base_bias", cand["bias"]))
+            next_rev = current_rev + 1
+            next_epoch = int(active_row["state_epoch"]) + 1
+
+            cur.execute(
+                "INSERT INTO recipe_versions ("
+                "recipe_version, brix_scales_json, weights_json, bias, base_weights_json, base_bias,"
+                "step_index, lock_rev, state_epoch, is_active, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?) "
+                "ON CONFLICT(recipe_version) DO UPDATE SET "
+                "brix_scales_json = excluded.brix_scales_json, weights_json = excluded.weights_json,"
+                "bias = excluded.bias, base_weights_json = excluded.base_weights_json,"
+                "base_bias = excluded.base_bias, step_index = 0, lock_rev = excluded.lock_rev,"
+                "state_epoch = excluded.state_epoch, is_active = 1, updated_at = excluded.updated_at",
+                (
+                    trial.candidate_version,
+                    json.dumps(scales),
+                    json.dumps(weights),
+                    bias,
+                    json.dumps(base_w),
+                    base_bias,
+                    next_rev,
+                    next_epoch,
+                    now,
+                ),
+            )
+            cur.execute("UPDATE recipe_versions SET is_active = 0 WHERE recipe_version != ?", (trial.candidate_version,))
+            cur.execute(
+                "UPDATE recipe_trials SET status = 'promoted', promotion_idempotency_key = ? WHERE trial_id = ?",
+                (idempotency_key, trial_id),
+            )
+            self._log_audit(
+                cur,
+                "trial_promotion",
+                trial.candidate_version,
+                next_epoch,
+                {
+                    "trial_id": trial_id,
+                    "idempotency_key": idempotency_key,
+                    "from_version": str(active_row["recipe_version"]),
+                    "baseline_lock_rev": trial.baseline_lock_rev,
+                    "digest": trial.digest,
+                },
+                now,
+            )
+            updated = cur.execute(
+                "SELECT * FROM recipe_versions WHERE recipe_version = ?",
+                (trial.candidate_version,),
+            ).fetchone()
+            snap = self._row_to_snapshot(updated)
+            return PromotionReceipt(
+                trial_id=trial_id,
+                candidate_version=trial.candidate_version,
+                deduplicated=False,
+                snapshot=snap,
+                previous_lock_rev=current_rev,
+                lock_rev=next_rev,
+                state_epoch=next_epoch,
+            )
 
     def seed_recipe(
         self,

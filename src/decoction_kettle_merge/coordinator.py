@@ -6,10 +6,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from decoction_kettle_merge.apothecary_wal_db.contracts import (
-    RecipeNotFoundError,
-    RecipeSnapshot,
-)
+from decoction_kettle_merge.apothecary_wal_db.contracts import RecipeNotFoundError
 from decoction_kettle_merge.apothecary_wal_db.service import ApothecaryWalLedger
 from decoction_kettle_merge.boil_weight_accum.contracts import (
     ScheduleConfig,
@@ -23,11 +20,13 @@ from decoction_kettle_merge.decoct_drift_fence.contracts import (
     StaleVersionFenceError,
 )
 from decoction_kettle_merge.decoct_drift_fence.service import DecoctDriftFence
-from decoction_kettle_merge.herbal_shard_fold.contracts import ModelParameters
 from decoction_kettle_merge.herbal_shard_fold.service import HerbalShardFolder
 from decoction_kettle_merge.kettle_batch_ingest.contracts import KettleAssayRecord
 from decoction_kettle_merge.kettle_batch_ingest.service import KettleBatchIngestor
 from decoction_kettle_merge.kettle_retract_probe.service import KettleRetractProbe
+from decoction_kettle_merge.recipe_trial_promotion.contracts import TrialCandidate
+from decoction_kettle_merge.recipe_trial_promotion.pipeline import run_calibration_pipeline
+from decoction_kettle_merge.recipe_trial_promotion.service import RecipeTrialRunner
 
 
 class DecoctionCoordinator:
@@ -51,6 +50,7 @@ class DecoctionCoordinator:
             outlier_temp=float(cfg.get("drift_fence", {}).get("outlier_temp", 1.5)),
             min_active_ratio=float(cfg.get("drift_fence", {}).get("min_active_ratio", 0.05)),
             max_weight_drift=float(cfg.get("drift_fence", {}).get("max_weight_drift", 2.0)),
+            surge_core_tolerance=float(cfg.get("drift_fence", {}).get("surge_core_tolerance", 1e-9)),
         )
         self.bounds = SensorBounds(
             brix_range=(float(bounds_cfg.get("brix_min", 0.0)), float(bounds_cfg.get("brix_max", 95.0))),
@@ -68,6 +68,16 @@ class DecoctionCoordinator:
         self.accumulator = BoilWeightAccumulator(self.folder)
         self.fence = DecoctDriftFence(self.drift_cfg)
         self.probe = KettleRetractProbe()
+        self.trial_runner = RecipeTrialRunner(
+            self.ledger,
+            ingestor=self.ingestor,
+            masker=self.masker,
+            folder=self.folder,
+            accumulator=self.accumulator,
+            fence=self.fence,
+            schedule_cfg=self.schedule_cfg,
+            drift_cfg=self.drift_cfg,
+        )
 
         self._bootstrap_recipes(cfg)
         self.acc_state: WeightAccumulatorState = self.accumulator.init_from_snapshot(
@@ -136,43 +146,27 @@ class DecoctionCoordinator:
         """Run full multi-kettle alignment pipeline, drift gate, and atomic WAL commit."""
         snap = self.ledger.get_active_snapshot()
         self.acc_state, _ = self.fence.reconcile_accumulator(self.ledger, self.acc_state, self.accumulator)
-        baseline_params = ModelParameters(
-            recipe_version=snap.recipe_version,
-            weights=snap.weights,
-            bias=snap.bias,
-            step_index=snap.step_index,
-        )
 
-        report = self.ingestor.ingest_and_slice(
-            records,
+        pipeline_res = run_calibration_pipeline(
+            records=records,
             batch_id=batch_id,
             batch_size=batch_size,
             cutoff_ts=cutoff_ts,
+            snapshot=snap,
+            start_acc=self.acc_state,
+            ingestor=self.ingestor,
+            masker=self.masker,
+            folder=self.folder,
+            accumulator=self.accumulator,
+            fence=self.fence,
+            schedule_cfg=self.schedule_cfg,
+            drift_cfg=self.drift_cfg,
+            promotion_gate=False,
         )
-        masked = self.masker.mask_records(report.accepted, cutoff_ts=cutoff_ts)
-        moments = self.masker.compute_moments(masked)
-        normalized = self.masker.scale_samples(masked, moments, snap.brix_scales)
-        norm_by_id = {item.run_id: item for item in normalized}
-
-        working_acc = self.acc_state
-        for slc in report.slices:
-            slc_norm = [norm_by_id[r.run_id] for r in slc.records if r.run_id in norm_by_id]
-            fold = self.folder.fold_samples(slc_norm, working_acc.params)
-            working_acc = self.accumulator.accumulate_fold(working_acc, fold)
-
-        stepped_acc, step_receipt = self.accumulator.step(
-            working_acc,
-            self.schedule_cfg,
-            expected_snapshot=snap,
-        )
-        verdict = self.fence.evaluate_gate(
-            samples=normalized,
-            proposed_params=stepped_acc.params,
-            baseline_params=baseline_params,
-            active_snapshot=snap,
-            expected_epoch=stepped_acc.checkpoint_epoch,
-            config=self.drift_cfg,
-        )
+        report = pipeline_res.report
+        stepped_acc = pipeline_res.stepped_acc
+        step_receipt = pipeline_res.step_receipt
+        verdict = pipeline_res.verdict
         if not verdict.approved:
             raise StaleVersionFenceError(f"commit blocked by drift fence: {verdict.block_reason}")
 
@@ -253,3 +247,57 @@ class DecoctionCoordinator:
             "isolated_stale_accumulator": isolated,
             "snapshot": new_snap.to_dict(),
         }
+
+    def run_recipe_trial(
+        self,
+        *,
+        trial_id: str,
+        candidate: TrialCandidate | dict[str, object],
+        records: Sequence[KettleAssayRecord],
+        batch_id: str,
+        batch_size: int = 4,
+        cutoff_ts: float | None = None,
+        persist: bool = True,
+    ) -> dict[str, object]:
+        """Run a read-only recipe trial without modifying online recipe, weights, or runs."""
+        spec = candidate if isinstance(candidate, TrialCandidate) else TrialCandidate.from_dict(candidate)
+        before = self.ledger.get_active_snapshot()
+        result = self.trial_runner.run_trial(
+            trial_id=trial_id,
+            candidate=spec,
+            records=records,
+            batch_id=batch_id,
+            batch_size=batch_size,
+            cutoff_ts=cutoff_ts,
+            persist=persist,
+        )
+        after = self.ledger.get_active_snapshot()
+        if (
+            after.recipe_version != before.recipe_version
+            or after.lock_rev != before.lock_rev
+            or after.state_epoch != before.state_epoch
+            or after.weights != before.weights
+        ):
+            raise RuntimeError("trial calculation unexpectedly mutated online ledger state")
+        return result.to_dict()
+
+    def promote_recipe_trial(
+        self,
+        trial_id: str,
+        expected_lock_rev: int,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Atomically cut over to a trial candidate; stale tokens are refused, retries dedup."""
+        idem = idempotency_key or f"promotion-{trial_id}"
+        receipt = self.ledger.promote_trial(
+            trial_id=trial_id,
+            idempotency_key=idem,
+            expected_lock_rev=expected_lock_rev,
+        )
+        if not receipt.deduplicated:
+            self.acc_state, _ = self.fence.reconcile_accumulator(
+                self.ledger,
+                self.acc_state,
+                self.accumulator,
+            )
+        return receipt.to_dict()

@@ -132,6 +132,96 @@ class TestCliAndHttpApi(unittest.TestCase):
         finally:
             coord.close()
 
+    def test_http_trial_then_promote_and_stale_conflict(self) -> None:
+        coord = DecoctionCoordinator(db_path=":memory:")
+        try:
+            router = DecoctionApiRouter(coord)
+            _, active = router.dispatch("GET", "/api/v1/recipes/active")
+            rev = active["snapshot"]["lock_rev"]
+            candidate = {
+                "candidate_version": "v2",
+                "brix_scales": [1.15, 0.95, 1.05, 0.9],
+                "weights": [0.18, 0.1, -0.04, 0.06],
+                "bias": 0.05,
+            }
+            trial_body = {
+                "trial_id": "http-trial-1",
+                "batch_id": "http-trial-batch",
+                "candidate": candidate,
+                "expected_lock_rev": rev,
+                "records": _sample_dicts(),
+            }
+            c_trial, trial_res = router.dispatch("POST", "/api/v1/recipes/trials", trial_body)
+            self.assertEqual(c_trial, 200)
+            self.assertEqual(trial_res["simulation"]["baseline_lock_rev"], rev)
+            self.assertEqual(
+                trial_res["simulation"]["candidate_snapshot"]["recipe_version"], "v2"
+            )
+
+            c_list, listed = router.dispatch("GET", "/api/v1/recipes/trials")
+            self.assertEqual(c_list, 200)
+            self.assertEqual(len(listed["trials"]), 1)
+
+            # A competing online commit bumps the revision, making the trial token stale.
+            commit_body = {
+                "batch_id": "http-interleaved",
+                "idempotency_key": "http-idem-interleave",
+                "expected_lock_rev": rev,
+                "records": _sample_dicts(),
+            }
+            c_commit, _ = router.dispatch("POST", "/api/v1/batches/ingest-commit", commit_body)
+            self.assertEqual(c_commit, 200)
+
+            c_stale, stale_err = router.dispatch(
+                "POST",
+                "/api/v1/recipes/trials/promote",
+                {"trial_id": "http-trial-1", "expected_lock_rev": rev},
+            )
+            self.assertEqual(c_stale, 409)
+            self.assertEqual(stale_err["error"], "conflict")
+
+            # A fresh trial against the current revision promotes, and retries dedup.
+            new_rev = coord.ledger.get_active_snapshot().lock_rev
+            fresh_body = {**trial_body, "trial_id": "http-trial-2"}
+            c_fresh, _ = router.dispatch("POST", "/api/v1/recipes/trials", fresh_body)
+            self.assertEqual(c_fresh, 200)
+            c_prom, prom = router.dispatch(
+                "POST",
+                "/api/v1/recipes/trials/promote",
+                {"trial_id": "http-trial-2", "expected_lock_rev": new_rev},
+            )
+            self.assertEqual(c_prom, 200)
+            self.assertFalse(prom["deduplicated"])
+            c_retry, retry = router.dispatch(
+                "POST",
+                "/api/v1/recipes/trials/promote",
+                {"trial_id": "http-trial-2", "expected_lock_rev": new_rev},
+            )
+            self.assertEqual(c_retry, 200)
+            self.assertTrue(retry["deduplicated"])
+            self.assertEqual(coord.ledger.get_active_snapshot().recipe_version, "v2")
+
+            c_missing, missing = router.dispatch(
+                "POST",
+                "/api/v1/recipes/trials/promote",
+                {"trial_id": "nope", "expected_lock_rev": new_rev},
+            )
+            self.assertEqual(c_missing, 404)
+            self.assertEqual(missing["error"], "trial_not_found")
+        finally:
+            coord.close()
+
+    def test_http_trial_routes_listed(self) -> None:
+        coord = DecoctionCoordinator(db_path=":memory:")
+        try:
+            router = DecoctionApiRouter(coord)
+            _, routes = router.dispatch("GET", "/routes")
+            paths = {item["path"] for item in routes["routes"]}
+            self.assertIn("/api/v1/recipes/trials", paths)
+            self.assertIn("/api/v1/recipes/trials/promote", paths)
+        finally:
+            coord.close()
+
     def test_http_ephemeral_port_smoke(self) -> None:
         server, coord = create_server(host="127.0.0.1", port=0, db_path=":memory:")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -149,7 +239,13 @@ class TestCliAndHttpApi(unittest.TestCase):
             thread.join(timeout=1.0)
 
     def test_cli_demo_bench_and_fault_replay_exit_zero(self) -> None:
-        for argv in (["demo"], ["bench", "--items", "60"], ["fault-replay"]):
+        for argv in (
+            ["demo"],
+            ["bench", "--items", "60"],
+            ["fault-replay"],
+            ["trial-demo"],
+            ["trial-bench", "--items", "120"],
+        ):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = cli_main(argv)

@@ -17,6 +17,7 @@ class DriftFenceConfig:
     outlier_temp: float = 1.5
     min_active_ratio: float = 0.05
     max_weight_drift: float = 2.0
+    surge_core_tolerance: float = 1e-9
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +55,10 @@ class DriftVerdict:
     weight_drift_norm: float
     outlier_kettles: tuple[str, ...]
     reliabilities: tuple[KettleReliability, ...]
+    line_mean_abs_residual: float = 0.0
+    reliable_kettle_ids: tuple[str, ...] = ()
+    core_residual_baseline: float = 0.0
+    core_residual_proposed: float = 0.0
 
     def to_dict(self) -> dict[str, object]:
         """Serialize verdict summary for diagnostics and HTTP responses."""
@@ -66,4 +71,8 @@ class DriftVerdict:
             "weight_drift_norm": self.weight_drift_norm,
             "outlier_kettles": list(self.outlier_kettles),
             "reliabilities": [r.to_dict() for r in self.reliabilities],
+            "line_mean_abs_residual": self.line_mean_abs_residual,
+            "reliable_kettle_ids": list(self.reliable_kettle_ids),
+            "core_residual_baseline": self.core_residual_baseline,
+            "core_residual_proposed": self.core_residual_proposed,
         }

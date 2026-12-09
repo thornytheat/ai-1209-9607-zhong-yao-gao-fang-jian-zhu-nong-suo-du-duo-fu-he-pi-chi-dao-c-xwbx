@@ -13,6 +13,14 @@ class RecipeNotFoundError(KeyError):
     """Raised when a requested recipe version does not exist in the ledger."""
 
 
+class TrialNotFoundError(KeyError):
+    """Raised when a recipe trial calculation cannot be found in the ledger."""
+
+
+class TrialPromotionBlockedError(RuntimeError):
+    """Raised when promotion is refused because the trial verdict was not approved."""
+
+
 @dataclass(frozen=True, slots=True)
 class RecipeSnapshot:
     """Authoritative versioned decoction concentration recipe and model state."""
@@ -90,3 +98,61 @@ class RetractionResult:
     new_epoch: int
     lock_rev: int
     reset_snapshot: RecipeSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class TrialRecord:
+    """Persisted dry-run trial calculation. It never mutates the online recipe or runs."""
+
+    trial_id: str
+    candidate_version: str
+    baseline_version: str
+    baseline_lock_rev: int
+    baseline_state_epoch: int
+    digest: str
+    status: str
+    verdict: dict[str, object]
+    simulated: dict[str, object]
+    candidate_snapshot: dict[str, object]
+    created_at: float
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize a trial record into a JSON-compatible dictionary."""
+        return {
+            "trial_id": self.trial_id,
+            "candidate_version": self.candidate_version,
+            "baseline_version": self.baseline_version,
+            "baseline_lock_rev": self.baseline_lock_rev,
+            "baseline_state_epoch": self.baseline_state_epoch,
+            "digest": self.digest,
+            "status": self.status,
+            "verdict": self.verdict,
+            "simulated": self.simulated,
+            "candidate_snapshot": self.candidate_snapshot,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionReceipt:
+    """Receipt returned by an idempotent trial promotion."""
+
+    trial_id: str
+    candidate_version: str
+    deduplicated: bool
+    snapshot: RecipeSnapshot
+    previous_lock_rev: int
+    lock_rev: int
+    state_epoch: int
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize a promotion receipt for CLI and HTTP responses."""
+        return {
+            "trial_id": self.trial_id,
+            "candidate_version": self.candidate_version,
+            "deduplicated": self.deduplicated,
+            "previous_lock_rev": self.previous_lock_rev,
+            "lock_rev": self.lock_rev,
+            "state_epoch": self.state_epoch,
+            "snapshot": self.snapshot.to_dict(),
+        }

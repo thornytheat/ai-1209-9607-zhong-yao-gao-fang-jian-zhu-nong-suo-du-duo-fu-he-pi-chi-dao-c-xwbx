@@ -17,6 +17,8 @@ PYTHONPATH=src pytest -q
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli demo
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli bench --items 400
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli fault-replay
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli trial-demo
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli trial-bench --items 800
 
 # 3. Start local stdlib HTTP API server
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli serve --host 0.0.0.0 --port 8000
@@ -29,6 +31,8 @@ PYTHONPATH=src python3 -m decoction_kettle_merge.cli serve --host 0.0.0.0 --port
 - **确定性分片归约**：保证逐条、微批、全批、任意乱序重排与多釜线分片归约下的梯度与特征统计严格等价。
 - **步进权重累积与异常釜抑制**：绑定配方规程版本执行 L2 裁剪与学习率衰减步进，并通过蒸汽突涌残差门控降低异常釜权重、阻断陈旧版本状态复用。
 - **SQLite WAL 规程台账与迟到撤回**：支持乐观锁并发控制、幂等提交去重、迟到化验记录撤回重算以及浓缩规程版本回滚隔离。
+- **只读规程试算与晋级**：试算复用线上同一确定性管线、零副作用且与切版后同批重算逐值一致；试算令牌在收釜/撤回/回切后失效，晋级与回切原子互斥、重试幂等。
+- **突涌釜系统裁决**：以受信基线锚定离群釜身份，仅当可靠釜核心取得真实残差改进时放行，拦截仅由蒸汽突涌驱动的整线偏移。
 
 ## 快速运行
 
@@ -44,6 +48,10 @@ PYTHONPATH=src python3 -m decoction_kettle_merge.cli bench --items 800
 
 # 运行不变量与故障回放
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli fault-replay
+
+# 运行试算/晋级端到端演示与 800 釜试算开销基准（耗时与峰值内存 ≤ 现网 3×）
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli trial-demo
+PYTHONPATH=src python3 -m decoction_kettle_merge.cli trial-bench --items 800
 
 # 启动标准库 HTTP 服务（容器默认映射宿主机 18366 -> 8000）
 PYTHONPATH=src python3 -m decoction_kettle_merge.cli serve --host 0.0.0.0 --port 8000
